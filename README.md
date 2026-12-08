@@ -2,7 +2,20 @@
 
 Reaction-associated pretraining with frozen ESM-C and MolFormer encoders, followed by ExtraTrees regression of `log10(kcat)`.
 
-This release reads supplied development/test assignments. It never regenerates a split from `kcat.csv`'s `fold` column. Existing projects and results are not modified.
+This release reads supplied development/test assignments. It does not regenerate a split from `kcat.csv`'s `fold` column.
+
+## Data availability
+
+The curated kinetic dataset is available at [Zenodo, DOI: 10.5281/zenodo.24519257](https://doi.org/10.5281/zenodo.24519257). Download the kinetic table and place it at `data/kcat.csv`. Use the matching random and homology assignments in `data/splits/`; preserve sample IDs and record order.
+
+| Resource | Use | Source |
+|---|---|---|
+| Curated kinetic dataset | Development and fixed-test evaluation | [RACE-Kinetics data deposit](https://doi.org/10.5281/zenodo.24519257) |
+| ReactZyme (Hua et al., 2024) | Enzyme–reaction pretraining without kcat labels | [Zenodo record 13635807, v2](https://zenodo.org/records/13635807) |
+| BRENDA (Hauenstein et al., 2026) | Source of measured kinetic values | [Database reference](https://doi.org/10.1093/nar/gkaf1113) |
+| SABIO-RK (Wittig et al., 2018) | Source of measured kinetic values | [Database reference](https://doi.org/10.1093/nar/gkx1065) |
+
+See [data/README.md](data/README.md) for download placement, input fields, partition requirements and preprocessing. Database citation years identify the references, not the extraction dates or database snapshots used to construct the curated table.
 
 ## Evaluation protocols
 
@@ -40,8 +53,6 @@ The model uses the following architecture and feature layout:
 
 The loss configuration contains only `enzyme_reaction`, `reactant_product` and `direction`. DIR filtering is controlled by `supervision.direction` (`conflict_masked_bce` by default, or `all_bce`). The `study`, `pretraining` and `loss_weighting` sections from research prototypes are not accepted.
 
-This release removes the inactive conditional head and its forward pass. ER/RP/DIR formulas are unchanged, but removing unused random initialization and dropout operations changes the random-number stream. Retrain all comparison arms with this release; numerical reproduction of older seeded runs is not promised.
-
 ## Installation and inputs
 
 Python 3.10 or newer is required. Install the appropriate PyTorch build for the server before installing the package:
@@ -63,7 +74,9 @@ data/
   models/molformer/
 ```
 
-`proteins.tsv` requires `Entry`, `Sequence`, and `Rhea ID`. `reactions.tsv` requires `Rhea ID`, `substrate`, and `product`. Place copies of both source tables in the paths above. The input dataset and split files also belong to this project.
+From the [ReactZyme deposit](https://zenodo.org/records/13635807), download `cleaned_uniprot_rhea.tsv` as `data/pretrain/reactzyme/source/proteins.tsv` and `rhea_molecules.tsv` as `data/pretrain/reactzyme/source/reactions.tsv`. Rename the files without changing their contents. `proteins.tsv` requires `Entry`, `Sequence`, and `Rhea ID`; `reactions.tsv` requires `Rhea ID`, `substrate`, and `product`.
+
+The regression target is the supplied `log10_value` column, not `value` or `log10kcat_max`. The runner preserves all records and rejects missing sequences, missing reactants or nonfinite labels rather than silently dropping them.
 
 When feature extraction needs an encoder, it checks the local model and downloads it only if incomplete. Complete feature caches skip the encoder entirely; complete local encoders are reused without contacting the Hub. There is no separate download entry point. Downloads use pinned revisions:
 
@@ -112,7 +125,23 @@ python run.py --config configs/default.json --experiments all --stage test
 
 Use `--protocol random` or `--protocol homology` to run one protocol. `--seeds 42` limits downstream training to one seed. Run all intended seeds before comparing seed means. `CUDA_VISIBLE_DEVICES=1` selects physical GPU 1 on a Linux server; ExtraTrees runs on the CPU.
 
-Completed final regressors carry their training identity inside the joblib file and can be reused after input/configuration checks. Pretraining keeps a resume checkpoint while incomplete; after successful completion, its completion metadata is stored in the best weights and the resume checkpoint is removed. Development validation and test predictions can be recomputed on later invocations. Changed inputs, parameters or implementation require a new result directory (`--results-dir results/new_run`). Runs sharing the same result root are serialized by a temporary PID lock.
+### Fixed-test example
+
+After installing the package and placing the input files above, train and evaluate the full model for one seed on the random protocol:
+
+```bash
+python run.py --config configs/default.json --protocol random --experiments full --seeds 42 --stage all
+```
+
+To repeat only the fixed-test evaluation after that run, retain its weights, prepared data and feature caches, and use the same configuration and result directory:
+
+```bash
+python run.py --config configs/default.json --protocol random --experiments full --seeds 42 --stage test
+```
+
+Replace `random` with `homology` for the other protocol. The `test` stage requires a completed matching model; it does not train one. Keep the complete `kcat.csv` as input: the split file selects test records. Do not replace it with a test-only CSV. Predictions are written to `results/random/full/seed_42/predictions/test.csv`, and metrics to `results/random/full/seed_42/evaluation/test.json`.
+
+Completed final regressors carry their training identity inside the joblib file and can be reused after input/configuration checks. Pretraining keeps a resume checkpoint while incomplete; after successful completion, its completion metadata is stored in the best weights and the resume checkpoint is removed. Development validation and test predictions can be recomputed on later invocations. Changed inputs, parameters or implementation require a new result directory (`--results-dir results/new_run`); incompatible feature caches must also be regenerated. Runs sharing the same result root are serialized by a temporary PID lock.
 
 ## Outputs
 
@@ -140,12 +169,8 @@ All feature arrays are stored under `data/`. Inner-fold regressors are not retai
 
 Only load trusted PyTorch/joblib checkpoints; these formats can deserialize Python objects.
 
-## Verification and release
+Prediction CSVs contain `sample_id`, zero-based `row_index`, `y_true`, `y_pred`, `protocol` and `seed`; development OOF predictions also identify the inner fold. Both `y_true` and `y_pred` are on the log10(kcat) scale. Evaluation reports contain PCC, SCC, R², RMSE, MAE and P1mag. MAE and RMSE are calculated on the log10 scale. P1mag is the percentage of records with `abs(y_pred - y_true) <= 1`, reported on a **0–100** scale. `test_metrics.csv` collects individual experiment/seed results, and `test_summary.csv` aggregates the specified seeds.
 
-```bash
-python -m unittest discover -s tests -v
-```
+## Reproducibility
 
-Tests cover partition integrity, sequence identity, development-only fitting, test-label perturbation, prediction coverage, modified-model detection, ER/RP/DIR gradients, conflict masks, and exact CPU checkpoint resume. A CPU integration test trains full and loss-ablation models with synthetic backbone vectors, constructs all 2,823 features, checks feature-only ablations, and completes inner validation and held-out regression. These tests do not establish scientific performance or validate the pretrained backbone extraction itself.
-
-The dataset, feature caches, model files, local configuration, and results are ignored by Git. The supplied split files are retained for reproducibility. Distribute the dataset through an appropriate repository with its hash and access conditions. Add the authors' chosen license, repository URL and manuscript citation before publication; none is invented here. Runtime package versions and source hashes are saved with each fitted experiment.
+Use the published kinetic table with its matching split files and run `--stage check` before training. This checks inputs and partition integrity; it is not a model-performance test. Runtime package versions and source hashes are saved with each fitted experiment. The dataset, feature caches, model files, local configuration and results are ignored by Git; the supplied split files are retained. Obtain data from the linked deposits and follow their access and reuse conditions.
